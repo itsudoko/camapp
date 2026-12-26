@@ -1,0 +1,232 @@
+package com.itsudoko.camapp;
+import android.app.*;
+import android.content.*;
+import android.graphics.*;
+import android.hardware.camera2.*;
+import android.hardware.camera2.params.StreamConfigurationMap;
+import android.media.*;
+import android.net.Uri;
+import android.os.*;
+import android.provider.MediaStore;
+import android.util.*;
+import android.view.*;
+import android.widget.*;
+import java.io.*;
+import java.util.*;
+
+public class MainActivity extends Activity implements TextureView.SurfaceTextureListener {
+  TextureView view; SeekBar focus, iso, shutter, ev, zoom, power; TextView status;
+  LinearLayout proPanel; View grid; CameraDevice cam; CameraCaptureSession session;
+  CameraCharacteristics info; ImageReader reader; Surface surface; Handler handler;
+  Size size, preview; int camIndex = 0; boolean pro, manualFocus, afLock, torch, quality = true, timer, busy;
+  final List<byte[]> frames = new ArrayList<>(); int expected;
+
+  public void onCreate(Bundle b) {
+    super.onCreate(b);
+    getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    HandlerThread t = new HandlerThread("cam"); t.start(); handler = new Handler(t.getLooper());
+    LinearLayout root = column(); FrameLayout box = new FrameLayout(this);
+    view = new TextureView(this); view.setSurfaceTextureListener(this);
+    grid = new View(this) { protected void onDraw(Canvas c) {
+      Paint p = new Paint(); p.setColor(0x88ffffff);
+      for (int i = 1; i < 3; i++) { c.drawLine(getWidth()*i/3f, 0, getWidth()*i/3f, getHeight(), p); c.drawLine(0, getHeight()*i/3f, getWidth(), getHeight()*i/3f, p); }
+    }};
+    grid.setVisibility(View.GONE); box.addView(view); box.addView(grid);
+    root.addView(box, new LinearLayout.LayoutParams(-1, 0, 1));
+    status = new TextView(this); root.addView(status);
+    LinearLayout panel = column();
+    zoom = slider(panel, "ズーム"); power = slider(panel, "処理の強さ"); power.setProgress(500);
+    proPanel = column(); proPanel.setVisibility(View.GONE); panel.addView(proPanel);
+    focus = slider(proPanel, "手動フォーカス(左=遠)"); iso = slider(proPanel, "ISO");
+    shutter = slider(proPanel, "シャッター速度"); ev = slider(proPanel, "露出補正"); ev.setProgress(500);
+    ScrollView sc = new ScrollView(this); sc.addView(panel);
+    root.addView(sc, new LinearLayout.LayoutParams(-1, dp(150)));
+    LinearLayout r1 = row(root), r2 = row(root);
+    button(r1, "おまかせ", v -> { pro = !pro; ((Button)v).setText(pro ? "プロ" : "おまかせ");
+      proPanel.setVisibility(pro ? View.VISIBLE : View.GONE); if (!pro) manualFocus = false; update(); });
+    button(r1, "画質優先", v -> { quality = !quality; ((Button)v).setText(quality ? "画質優先" : "速度優先"); });
+    button(r1, "AF固定", v -> lockFocus());
+    button(r1, "∞", v -> { if (minFocus() > 0) { manualFocus = true; focus.setProgress(0); update(); } else say("この端末は手動フォーカス非対応"); });
+    button(r2, "切替", v -> { if (busy) return; camIndex++; afLock = manualFocus = false; close(); open(); });
+    button(r2, "ライト", v -> { torch = !torch; update(); });
+    button(r2, "タイマー", v -> { timer = !timer; say(timer ? "3秒タイマー ON" : "タイマー OFF"); });
+    button(r2, "枠線", v -> grid.setVisibility(grid.getVisibility() == View.GONE ? View.VISIBLE : View.GONE));
+    button(r2, "診断", v -> diagnose());
+    button(root, "●  撮影", v -> { if (busy) return; busy = true; if (timer) { say("3秒後に撮影"); handler.postDelayed(this::shoot, 3000); } else shoot(); });
+    setContentView(root);
+  }
+
+  LinearLayout column() { LinearLayout l = new LinearLayout(this); l.setOrientation(1); return l; }
+  LinearLayout row(LinearLayout p) { LinearLayout l = new LinearLayout(this); p.addView(l); return l; }
+  int dp(int v) { return (int)(v * getResources().getDisplayMetrics().density); }
+  void button(LinearLayout p, String s, View.OnClickListener c) {
+    Button b = new Button(this); b.setText(s); b.setTextSize(12); b.setOnClickListener(c);
+    p.addView(b, p.getOrientation() == 0 ? new LinearLayout.LayoutParams(0, -2, 1) : new LinearLayout.LayoutParams(-1, -2));
+  }
+  SeekBar slider(LinearLayout p, String name) {
+    TextView t = new TextView(this); t.setText(name); p.addView(t);
+    SeekBar s = new SeekBar(this); s.setMax(1000); p.addView(s);
+    s.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+      public void onProgressChanged(SeekBar x, int v, boolean user) { if (user) { if (x == focus) manualFocus = true; if (x != power) update(); } }
+      public void onStartTrackingTouch(SeekBar x) {} public void onStopTrackingTouch(SeekBar x) {}
+    });
+    return s;
+  }
+  void say(String s) { runOnUiThread(() -> status.setText(s)); }
+
+  protected void onResume() { super.onResume(); if (view.isAvailable()) open(); }
+  protected void onPause() { close(); super.onPause(); }
+  public void onSurfaceTextureAvailable(SurfaceTexture s, int w, int h) { open(); }
+  public void onSurfaceTextureSizeChanged(SurfaceTexture s, int w, int h) {}
+  public boolean onSurfaceTextureDestroyed(SurfaceTexture s) { return true; }
+  public void onSurfaceTextureUpdated(SurfaceTexture s) {}
+  public void onRequestPermissionsResult(int c, String[] p, int[] r) { if (checkSelfPermission(android.Manifest.permission.CAMERA) == 0) open(); else say("カメラの許可が必要です"); }
+
+  void open() {
+    if (cam != null) return;
+    if (Build.VERSION.SDK_INT >= 23 && checkSelfPermission(android.Manifest.permission.CAMERA) != 0) {
+      requestPermissions(new String[]{android.Manifest.permission.CAMERA, android.Manifest.permission.WRITE_EXTERNAL_STORAGE}, 1); return;
+    }
+    try {
+      CameraManager m = (CameraManager)getSystemService(CAMERA_SERVICE);
+      String[] ids = m.getCameraIdList(); String id = ids[camIndex % ids.length];
+      info = m.getCameraCharacteristics(id);
+      StreamConfigurationMap map = info.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+      size = pick(map.getOutputSizes(ImageFormat.JPEG), 5100000);
+      preview = pick(map.getOutputSizes(SurfaceTexture.class), 1600000);
+      reader = ImageReader.newInstance(size.getWidth(), size.getHeight(), ImageFormat.JPEG, 10);
+      reader.setOnImageAvailableListener(r -> {
+        try (Image i = r.acquireNextImage()) {
+          java.nio.ByteBuffer buf = i.getPlanes()[0].getBuffer(); byte[] d = new byte[buf.remaining()]; buf.get(d); frames.add(d);
+        }
+        finishIfReady();
+      }, handler);
+      int bw = view.getWidth(), bh = ((View)view.getParent()).getHeight();
+      int w = Math.min(bw, bh * preview.getHeight() / preview.getWidth());
+      view.setLayoutParams(new FrameLayout.LayoutParams(w, w * preview.getWidth() / preview.getHeight(), Gravity.CENTER));
+      grid.setLayoutParams(new FrameLayout.LayoutParams(view.getLayoutParams()));
+      m.openCamera(id, new CameraDevice.StateCallback() {
+        public void onOpened(CameraDevice c) { cam = c; start(); }
+        public void onDisconnected(CameraDevice c) { c.close(); cam = null; }
+        public void onError(CameraDevice c, int e) { c.close(); cam = null; say("カメラエラー " + e); }
+      }, handler);
+    } catch (Exception e) { say("起動失敗: " + e.getMessage()); }
+  }
+  Size pick(Size[] all, int max) {
+    Size best = null, small = all[0];
+    for (Size s : all) {
+      int a = s.getWidth()*s.getHeight();
+      if (a < small.getWidth()*small.getHeight()) small = s;
+      if (a <= max && s.getWidth()*3 == s.getHeight()*4 && (best == null || a > best.getWidth()*best.getHeight())) best = s;
+    }
+    return best != null ? best : small;
+  }
+  void start() {
+    try {
+      SurfaceTexture t = view.getSurfaceTexture(); t.setDefaultBufferSize(preview.getWidth(), preview.getHeight());
+      surface = new Surface(t);
+      cam.createCaptureSession(Arrays.asList(surface, reader.getSurface()), new CameraCaptureSession.StateCallback() {
+        public void onConfigured(CameraCaptureSession s) { session = s; update(); }
+        public void onConfigureFailed(CameraCaptureSession s) { say("カメラ設定に失敗"); }
+      }, handler);
+    } catch (Exception e) { say(e.getMessage()); }
+  }
+  void close() { if (cam != null) cam.close(); cam = null; session = null; if (reader != null) reader.close(); reader = null; busy = false; }
+
+  float minFocus() { Float f = info == null ? null : info.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE); return f == null ? 0 : f; }
+  boolean manualSensor() {
+    int[] c = info.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
+    if (c != null) for (int x : c) if (x == CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) return true;
+    return false;
+  }
+  CaptureRequest.Builder request(int template, Surface target) throws CameraAccessException {
+    CaptureRequest.Builder q = cam.createCaptureRequest(template); q.addTarget(target);
+    if (manualFocus && minFocus() > 0) { q.set(CaptureRequest.CONTROL_AF_MODE, 0); q.set(CaptureRequest.LENS_FOCUS_DISTANCE, minFocus()*focus.getProgress()/1000f); }
+    else q.set(CaptureRequest.CONTROL_AF_MODE, afLock ? CaptureRequest.CONTROL_AF_MODE_AUTO : CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+    if (pro && manualSensor()) {
+      Range<Integer> i = info.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
+      Range<Long> e = info.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
+      long max = Math.min(e.getUpper(), 500000000L);
+      long ns = (long)(e.getLower() * Math.pow((double)max/e.getLower(), shutter.getProgress()/1000.0));
+      q.set(CaptureRequest.CONTROL_AE_MODE, 0);
+      q.set(CaptureRequest.SENSOR_SENSITIVITY, i.getLower() + (i.getUpper()-i.getLower())*iso.getProgress()/1000);
+      q.set(CaptureRequest.SENSOR_EXPOSURE_TIME, ns);
+      say("手動露出 " + ns/1000000.0 + "ms");
+    } else if (pro) {
+      Range<Integer> r = info.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE);
+      q.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, r.getLower() + (r.getUpper()-r.getLower())*ev.getProgress()/1000);
+    }
+    q.set(CaptureRequest.FLASH_MODE, torch ? CaptureRequest.FLASH_MODE_TORCH : CaptureRequest.FLASH_MODE_OFF);
+    Rect a = info.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+    float z = 1 + (info.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)-1)*zoom.getProgress()/1000f;
+    int w = (int)(a.width()/z), h = (int)(a.height()/z), x = (a.width()-w)/2, y = (a.height()-h)/2;
+    q.set(CaptureRequest.SCALER_CROP_REGION, new Rect(x, y, x+w, y+h));
+    return q;
+  }
+  void update() {
+    if (session == null) return;
+    try { session.setRepeatingRequest(request(CameraDevice.TEMPLATE_PREVIEW, surface).build(), null, handler); }
+    catch (Exception e) { say(e.getMessage()); }
+  }
+  void lockFocus() {
+    if (session == null) return;
+    afLock = !afLock; manualFocus = false; update();
+    if (afLock) try {
+      CaptureRequest.Builder q = request(CameraDevice.TEMPLATE_PREVIEW, surface);
+      q.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START);
+      session.capture(q.build(), null, handler);
+    } catch (Exception e) { say(e.getMessage()); }
+    say(afLock ? "AF固定 ON" : "AF固定 OFF");
+  }
+  void shoot() {
+    if (session == null) { busy = false; return; }
+    try {
+      int n = quality ? 8 : 1; frames.clear(); expected = n;
+      CaptureRequest.Builder q = request(CameraDevice.TEMPLATE_STILL_CAPTURE, reader.getSurface());
+      q.set(CaptureRequest.JPEG_QUALITY, (byte)97);
+      say("撮影中… 動かさないでください");
+      session.captureBurst(Collections.nCopies(n, q.build()), new CameraCaptureSession.CaptureCallback() {
+        public void onCaptureFailed(CameraCaptureSession s, CaptureRequest r, CaptureFailure f) { expected--; finishIfReady(); }
+      }, handler);
+    } catch (Exception e) { busy = false; say(e.getMessage()); }
+  }
+  void finishIfReady() {
+    if (!busy || frames.size() < expected) return;
+    if (frames.isEmpty()) { busy = false; say("撮影に失敗しました"); return; }
+    List<byte[]> list = new ArrayList<>(frames); frames.clear(); expected = Integer.MAX_VALUE;
+    int rotation = info.get(CameraCharacteristics.SENSOR_ORIENTATION);
+    float strength = power.getProgress()/1000f;
+    say("処理中…");
+    new Thread(() -> {
+      try {
+        Bitmap b = Processor.run(list, strength);
+        Matrix m = new Matrix(); m.postRotate(rotation);
+        save(Bitmap.createBitmap(b, 0, 0, b.getWidth(), b.getHeight(), m, true));
+        say("保存しました");
+      } catch (Exception | OutOfMemoryError e) { say("処理失敗: " + e); }
+      busy = false;
+    }).start();
+  }
+  void save(Bitmap b) throws IOException {
+    String name = "CamApp_" + System.currentTimeMillis() + ".jpg";
+    if (Build.VERSION.SDK_INT >= 29) {
+      ContentValues v = new ContentValues(); v.put("_display_name", name); v.put("mime_type", "image/jpeg"); v.put("relative_path", "Pictures/CamApp");
+      Uri u = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v);
+      try (OutputStream o = getContentResolver().openOutputStream(u)) { b.compress(Bitmap.CompressFormat.JPEG, 95, o); }
+    } else {
+      File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "CamApp"); dir.mkdirs();
+      File f = new File(dir, name);
+      try (OutputStream o = new FileOutputStream(f)) { b.compress(Bitmap.CompressFormat.JPEG, 95, o); }
+      MediaScannerConnection.scanFile(this, new String[]{f.getPath()}, null, null);
+    }
+  }
+  void diagnose() {
+    if (info == null) return;
+    new AlertDialog.Builder(this).setTitle("端末診断").setMessage(Build.MODEL + " / Android " + Build.VERSION.RELEASE
+      + "\nハードウェアレベル: " + info.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL) + " (2=LEGACY)"
+      + "\n手動露出: " + manualSensor() + "\n手動フォーカス: " + (minFocus() > 0)
+      + "\nISO: " + info.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+      + "\n露光時間(ns): " + info.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+      + "\n撮影サイズ: " + size).setPositiveButton("OK", null).show();
+  }
+}
