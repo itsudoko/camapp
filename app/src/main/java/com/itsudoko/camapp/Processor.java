@@ -4,7 +4,7 @@ import java.util.List;
 
 /** 複数枚の位置合わせ合成 → 暗部補正 → 輪郭強調(AI不使用) */
 class Processor {
-  static Bitmap run(List<byte[]> frames, float strength) {
+  static Bitmap run(List<byte[]> frames, float strength, boolean bright, boolean sharp) {
     int w = 0, h = 0; int[] ref = null, cur = null; short[] sum = null;
     for (byte[] f : frames) {
       Bitmap b = BitmapFactory.decodeByteArray(f, 0, f.length);
@@ -34,7 +34,7 @@ class Processor {
     sum = null;
     double mean = Math.max(0.02, total / (255.0*w*h));
     double gamma = Math.max(0.45, Math.min(1, Math.log(0.45)/Math.log(mean)));
-    gamma = 1 + (gamma - 1) * strength;
+    gamma = bright ? 1 + (gamma - 1) * strength : 1;
     int[] lut = new int[256];
     for (int i = 0; i < 256; i++) lut[i] = (int)Math.round(255*Math.pow(i/255.0, gamma));
     for (int i = 0; i < ref.length; i++) {
@@ -46,7 +46,7 @@ class Processor {
     for (int y = 0; y < h; y++) {
       for (int x = 0; x < w; x++) {
         int i = y*w+x, p = ref[i];
-        if (x > 0 && y > 0 && x < w-1 && y < h-1) {
+        if (sharp && x > 0 && y > 0 && x < w-1 && y < h-1) {
           int g = p>>8&255;
           int blur = ((ref[i-1]>>8&255)+(ref[i+1]>>8&255)+(ref[i-w]>>8&255)+(ref[i+w]>>8&255))/4;
           int d = g - blur;

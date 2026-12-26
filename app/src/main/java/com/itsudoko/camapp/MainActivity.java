@@ -26,7 +26,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
   boolean recording; MediaRecorder recorder; Surface recSurface; ParcelFileDescriptor file; Uri videoUri; File videoFile;
   final Runnable hideRing = () -> { ringX = -1; ring.invalidate(); };
 
-  int proc, param = -1, deg; boolean videoMode, volZoom, lefty; Uri lastUri; String lastType = "image/*";
+  int param = -1, deg; boolean merge, bright, sharp; CaptureRequest still; CameraCaptureSession.CaptureCallback stillCallback; boolean videoMode, volZoom, lefty; Uri lastUri; String lastType = "image/*";
   LinearLayout top, modes, shots, kinds, panel, chips, tools; SeekBar wb; Chronometer clock; Button autoButton;
   final int[] WB = {1, 5, 6, 2, 3}; final String[] WBN = {"オート", "晴天", "曇り", "電球", "蛍光灯"}, NAMES = {"ISO", "SS", "EV", "WB", "MF"}, PROC = {"合成", "軽い", "OFF"};
   final Button[] chip = new Button[5]; final List<View> icons = new ArrayList<>(); OrientationEventListener turn;
@@ -35,12 +35,12 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
   public void onCreate(Bundle state) {
     super.onCreate(state);
     getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-    SharedPreferences pref = getPreferences(0); proc = pref.getInt("proc", 0); volZoom = pref.getBoolean("vol", false); lefty = pref.getBoolean("left", false);
+    SharedPreferences pref = getPreferences(0); merge = pref.getBoolean("merge", false); bright = pref.getBoolean("bright", true); sharp = pref.getBoolean("sharp", true); volZoom = pref.getBoolean("vol", false); lefty = pref.getBoolean("left", false);
     HandlerThread t = new HandlerThread("cam"); t.start(); handler = new Handler(t.getLooper());
     LinearLayout root = column(); root.setBackgroundColor(Color.BLACK); top = row(root);
     icon(button(top, "", v -> { torch = !torch; icon((Button)v, torch ? 1 : 0, 30); say(torch ? "ライト ON" : "ライト OFF"); update(); }), 0, 30);
     icon(button(top, "", v -> { timer = !timer; icon((Button)v, timer ? 3 : 2, 30); say(timer ? "タイマー 3秒" : "タイマー OFF"); }), 2, 30);
-    icon(button(top, "", v -> { proc = (proc+1)%3; icon((Button)v, 4+proc, 30); say("処理: " + PROC[proc]); pref.edit().putInt("proc", proc).apply(); }), 4+proc, 30);
+    icon(button(top, "", v -> processing((Button)v)), procIcon(), 30);
     Button gridButton = button(top, "", v -> grid.setVisibility(grid.getVisibility() == View.GONE ? View.VISIBLE : View.GONE));
     icon(gridButton, 7, 30); icon(button(top, "", v -> settings()), 8, 30);
     FrameLayout box = new FrameLayout(this);
@@ -97,6 +97,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
       if (o < 0 || recording) return; int d = (o+45)/90*90%360;
       if (d != deg) { deg = d; for (View i : icons) i.setRotation(d == 270 ? 90 : -d); }
     }};
+    for (LinearLayout l : new LinearLayout[]{modes, kinds, chips, tools}) for (int i = 0; i < l.getChildCount(); i++) { Button c = (Button)l.getChildAt(i); c.setMinHeight(dp(72)); c.setMinimumHeight(dp(72)); c.setTextSize(15); }
     setContentView(root); mode(false);
   }
   SeekBar bar(int max) {
@@ -202,6 +203,18 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     b.setCompoundDrawablesWithIntrinsicBounds(null, d, null, null);
     b.setPadding(0, dp(8), 0, dp(8));
   }
+  int procIcon() { return merge ? 4 : bright || sharp ? 5 : 6; }
+  boolean legacy() { return info.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL) == CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY; }
+  void processing(final Button from) {
+    final boolean[] on = {merge, bright, sharp};
+    new AlertDialog.Builder(this).setTitle("画像処理(写真)")
+      .setMultiChoiceItems(new String[]{"複数枚合成(ノイズ低減・古い機種は不安定)", "暗い部分を明るくする", "輪郭をくっきりさせる"}, on, (x, i, c) -> on[i] = c)
+      .setPositiveButton("決定", (x, w) -> {
+        merge = on[0]; bright = on[1]; sharp = on[2];
+        getPreferences(0).edit().putBoolean("merge", merge).putBoolean("bright", bright).putBoolean("sharp", sharp).apply();
+        icon(from, procIcon(), 30); say(merge || bright || sharp ? "画像処理を変更しました" : "画像処理 OFF");
+      }).setNegativeButton("キャンセル", null).show();
+  }
   int rotation() {
     int o = info.get(CameraCharacteristics.SENSOR_ORIENTATION);
     return (info.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT ? o - deg + 360 : o + deg) % 360;
@@ -223,7 +236,10 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
   protected void onDestroy() { handler.getLooper().quit(); super.onDestroy(); }
   protected void onPause() { turn.disable(); close(); super.onPause(); }
   public void onSurfaceTextureAvailable(SurfaceTexture s, int w, int h) { open(); }
-  public void onSurfaceTextureSizeChanged(SurfaceTexture s, int w, int h) {}
+  public void onSurfaceTextureSizeChanged(SurfaceTexture s, int w, int h) {
+    if (preview == null) return;
+    s.setDefaultBufferSize(preview.getWidth(), preview.getHeight()); if (cam != null && !recording && !busy) start();
+  }
   public boolean onSurfaceTextureDestroyed(SurfaceTexture s) { return true; }
   public void onSurfaceTextureUpdated(SurfaceTexture s) {}
   public void onRequestPermissionsResult(int c, String[] p, int[] r) { if (checkSelfPermission(android.Manifest.permission.CAMERA) == 0) open(); else say("カメラの許可が必要です"); }
@@ -245,6 +261,8 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         try (Image i = r.acquireNextImage()) {
           java.nio.ByteBuffer buf = i.getPlanes()[0].getBuffer(); byte[] d = new byte[buf.remaining()]; buf.get(d); frames.add(d);
         }
+        if (legacy() && busy && frames.size() < expected && session != null) try { session.capture(still, stillCallback, handler); }
+          catch (Exception e) { expected = frames.size(); }
         finishIfReady();
       }, handler);
       int bw = view.getWidth(), bh = ((View)view.getParent()).getHeight();
@@ -256,7 +274,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
       m.openCamera(id, new CameraDevice.StateCallback() {
         public void onOpened(CameraDevice c) { opening = false; cam = c; runOnUiThread(() -> sliders()); start(); }
         public void onDisconnected(CameraDevice c) { opening = false; c.close(); cam = null; }
-        public void onError(CameraDevice c, int e) { opening = false; c.close(); cam = null; say("カメラエラー " + e); }
+        public void onError(CameraDevice c, int e) { opening = false; busy = false; session = null; c.close(); cam = null; say("カメラエラー " + e); }
       }, handler);
     } catch (Exception e) { opening = false; say("起動失敗: " + e.getMessage()); }
   }
@@ -399,6 +417,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
       recorder.setAudioSource(MediaRecorder.AudioSource.CAMCORDER); recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE);
       recorder.setProfile(CamcorderProfile.get(id, quality_));
       recorder.setOrientationHint(rotation());
+      if (legacy) { recorder.setVideoSize(640, 480); recorder.setVideoEncodingBitRate(2500000); }
       String name = "CamApp_" + System.currentTimeMillis() + ".mp4";
       if (Build.VERSION.SDK_INT >= 29) {
         ContentValues v = new ContentValues(); v.put("_display_name", name); v.put("mime_type", "video/mp4"); v.put("relative_path", "Movies/CamApp");
@@ -410,6 +429,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
       }
       recorder.prepare(); recSurface = recorder.getSurface();
       session.stopRepeating(); session = null; busy = true;
+      if (legacy) { view.getSurfaceTexture().setDefaultBufferSize(640, 480); surface = new Surface(view.getSurfaceTexture()); }
       cam.createCaptureSession(Arrays.asList(surface, recSurface), new CameraCaptureSession.StateCallback() {
         public void onConfigured(CameraCaptureSession s) { runOnUiThread(() -> {
           try { session = s; recording = true; recorder.start(); update(); icon(videoButton, 13, 72); recUi(true); say("録画中"); }
@@ -436,27 +456,30 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
   void shoot() {
     if (session == null) { busy = false; return; }
     try {
-      int n = proc == 0 ? 8 : 1; frames.clear(); expected = n;
+      int n = merge ? (legacy() ? 4 : 8) : 1; frames.clear(); expected = n;
       CaptureRequest.Builder q = request(CameraDevice.TEMPLATE_STILL_CAPTURE, reader.getSurface());
       q.set(CaptureRequest.JPEG_QUALITY, (byte)97);
-      if (proc == 2) q.set(CaptureRequest.JPEG_ORIENTATION, rotation());
+      if (!merge && !bright && !sharp) q.set(CaptureRequest.JPEG_ORIENTATION, rotation());
       say("撮影中… 動かさないでください");
-      session.captureBurst(Collections.nCopies(n, q.build()), new CameraCaptureSession.CaptureCallback() {
-        public void onCaptureFailed(CameraCaptureSession s, CaptureRequest r, CaptureFailure f) { expected--; finishIfReady(); }
-      }, handler);
+      still = q.build();
+      stillCallback = new CameraCaptureSession.CaptureCallback() {
+        public void onCaptureFailed(CameraCaptureSession s, CaptureRequest r, CaptureFailure f) { expected = legacy() ? frames.size() : expected-1; finishIfReady(); }
+      };
+      if (legacy()) session.capture(still, stillCallback, handler);
+      else session.captureBurst(Collections.nCopies(n, still), stillCallback, handler);
     } catch (Exception e) { busy = false; say(e.getMessage()); }
   }
   void finishIfReady() {
     if (!busy || frames.size() < expected) return;
     if (frames.isEmpty()) { busy = false; say("撮影に失敗しました"); return; }
     List<byte[]> list = new ArrayList<>(frames); frames.clear(); expected = Integer.MAX_VALUE;
-    int rotation = rotation(); boolean raw = proc == 2;
+    int rotation = rotation(); boolean raw = !merge && !bright && !sharp, br = bright, sh = sharp;
     float strength = power.getProgress()/1000f;
     say("処理中…");
     new Thread(() -> {
       try {
         if (raw) { save(null, list.get(0)); say("保存しました"); busy = false; return; }
-        Bitmap b = Processor.run(list, strength);
+        Bitmap b = Processor.run(list, strength, br, sh);
         Matrix m = new Matrix(); m.postRotate(rotation);
         save(Bitmap.createBitmap(b, 0, 0, b.getWidth(), b.getHeight(), m, true), null);
         say("保存しました");
