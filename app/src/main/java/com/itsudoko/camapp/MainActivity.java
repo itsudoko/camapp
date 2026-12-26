@@ -37,12 +37,12 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     SharedPreferences pref = getPreferences(0); proc = pref.getInt("proc", 0); volZoom = pref.getBoolean("vol", false); lefty = pref.getBoolean("left", false);
     HandlerThread t = new HandlerThread("cam"); t.start(); handler = new Handler(t.getLooper());
-    LinearLayout root = column(); top = row(root);
-    button(top, "⚡ライト", v -> { torch = !torch; update(); });
-    button(top, "⏱切", v -> { timer = !timer; ((Button)v).setText(timer ? "⏱3秒" : "⏱切"); });
-    button(top, "処理:" + PROC[proc], v -> { proc = (proc+1)%3; ((Button)v).setText("処理:" + PROC[proc]); pref.edit().putInt("proc", proc).apply(); });
-    button(top, "# 枠線", v -> grid.setVisibility(grid.getVisibility() == View.GONE ? View.VISIBLE : View.GONE));
-    button(top, "︙", v -> settings());
+    LinearLayout root = column(); root.setBackgroundColor(Color.BLACK); top = row(root);
+    icon(button(top, "", v -> { torch = !torch; icon((Button)v, torch ? 1 : 0, 30); say(torch ? "ライト ON" : "ライト OFF"); update(); }), 0, 30);
+    icon(button(top, "", v -> { timer = !timer; icon((Button)v, timer ? 3 : 2, 30); say(timer ? "タイマー 3秒" : "タイマー OFF"); }), 2, 30);
+    icon(button(top, "", v -> { proc = (proc+1)%3; icon((Button)v, 4+proc, 30); say("処理: " + PROC[proc]); pref.edit().putInt("proc", proc).apply(); }), 4+proc, 30);
+    Button gridButton = button(top, "", v -> grid.setVisibility(grid.getVisibility() == View.GONE ? View.VISIBLE : View.GONE));
+    icon(gridButton, 7, 30); icon(button(top, "", v -> settings()), 8, 30);
     FrameLayout box = new FrameLayout(this);
     view = new TextureView(this); view.setSurfaceTextureListener(this);
     grid = new View(this) { protected void onDraw(Canvas c) {
@@ -82,12 +82,13 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     modes = row(root);
     button(modes, "● おまかせ", v -> mode(false)); button(modes, "プロ", v -> mode(true));
     shots = row(root);
-    button(shots, "直前", v -> { if (lastUri != null) try { startActivity(new Intent(Intent.ACTION_VIEW).setDataAndType(lastUri, lastType).addFlags(1)); } catch (ActivityNotFoundException e) { say("表示できるアプリがありません"); } });
-    shutterButton = videoButton = button(shots, "●", v -> {
+    Button last = button(shots, "", v -> { if (lastUri != null) try { startActivity(new Intent(Intent.ACTION_VIEW).setDataAndType(lastUri, lastType).addFlags(1)); } catch (ActivityNotFoundException e) { say("表示できるアプリがありません"); } });
+    icon(last, 9, 34);
+    shutterButton = videoButton = button(shots, "", v -> {
       if (videoMode) { if (recording) stopVideo(true); else startVideo(); return; }
       if (busy) return; busy = true; if (timer) { say("3秒後に撮影"); handler.postDelayed(this::shoot, 3000); } else shoot(); });
-    shutterButton.setTextSize(32); shutterButton.setOnLongClickListener(v -> true);
-    button(shots, "⟲切替", v -> { if (busy || recording) return; camIndex++; afLock = manualFocus = manualExp = false; tapX = -1; select(-1); close(); open(); });
+    icon(shutterButton, 11, 72); shutterButton.setOnLongClickListener(v -> true);
+    icon(button(shots, "", v -> { if (busy || recording) return; camIndex++; afLock = manualFocus = manualExp = false; tapX = -1; select(-1); close(); open(); }), 10, 34);
     kinds = row(root);
     button(kinds, "● 写真", v -> kind(false)); button(kinds, "動画", v -> kind(true));
     for (LinearLayout l : new LinearLayout[]{top, shots}) for (int i = 0; i < l.getChildCount(); i++) icons.add(l.getChildAt(i));
@@ -146,7 +147,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     if (!on) for (int i = 0; i < 5; i++) setAuto(i);
     mark(modes, on); select(-1); update();
   }
-  void kind(boolean video) { if (recording || busy) return; videoMode = video; mark(kinds, video); shutterButton.setTextColor(video ? Color.RED : Color.WHITE); }
+  void kind(boolean video) { if (recording || busy) return; videoMode = video; mark(kinds, video); icon(shutterButton, video ? 12 : 11, 72); }
   void mark(LinearLayout l, boolean second) { for (int i = 0; i < 2; i++) ((Button)l.getChildAt(i)).setTextColor((i == 1) == second ? Color.YELLOW : Color.GRAY); }
   void scale(float z) { for (View x : new View[]{view, peak}) { x.setScaleX(z); x.setScaleY(z); } }
   void addZoom(int d) { zoom.setProgress(zoom.getProgress() + d); update(); }
@@ -171,6 +172,36 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     new AlertDialog.Builder(this).setTitle("設定").setView(l).setPositiveButton("閉じる", null)
       .setOnDismissListener(d -> { power.setProgress(b.getProgress()); pref.edit().putInt("power", b.getProgress()).apply(); }).show();
   }
+  void icon(Button b, final int type, int size) {
+    final int px = dp(size);
+    android.graphics.drawable.Drawable d = new android.graphics.drawable.Drawable() {
+      public void draw(Canvas c) {
+        Paint q = new Paint(Paint.ANTI_ALIAS_FLAG); q.setColor(type == 1 || type == 3 ? Color.YELLOW : Color.WHITE);
+        q.setStyle(Paint.Style.STROKE); q.setStrokeWidth(type > 10 ? 1f : 1.8f); q.setStrokeCap(Paint.Cap.ROUND); q.setStrokeJoin(Paint.Join.ROUND);
+        c.save(); c.translate(getBounds().left, getBounds().top); c.scale(px/24f, px/24f);
+        Path a = new Path();
+        if (type < 2) { a.moveTo(13,2); a.lineTo(5,14); a.lineTo(11,14); a.lineTo(10,22); a.lineTo(19,9); a.lineTo(13,9); a.close(); }
+        else if (type < 4) { a.addCircle(12,13,8, Path.Direction.CW); a.moveTo(9,2); a.lineTo(15,2); if (type == 2) { a.moveTo(12,9); a.lineTo(12,13); a.lineTo(15,15); } }
+        else if (type == 4) { a.addRoundRect(new RectF(3,9,15,21), 2, 2, Path.Direction.CW); a.moveTo(6,6); a.lineTo(18,6); a.lineTo(18,18); a.moveTo(9,3); a.lineTo(21,3); a.lineTo(21,15); }
+        else if (type < 7) { a.addRoundRect(new RectF(4,4,20,20), 3, 3, Path.Direction.CW); if (type == 5) { a.moveTo(12,8); a.lineTo(12,16); a.moveTo(8,12); a.lineTo(16,12); } else { a.moveTo(3,21); a.lineTo(21,3); } }
+        else if (type == 7) { for (int i = 9; i <= 15; i += 6) { a.moveTo(i,3); a.lineTo(i,21); a.moveTo(3,i); a.lineTo(21,i); } }
+        else if (type == 8) { for (int i = 5; i <= 19; i += 7) a.addCircle(12,i,1, Path.Direction.CW); }
+        else if (type == 9) { a.addRoundRect(new RectF(3,4,21,20), 3, 3, Path.Direction.CW); a.moveTo(4,18); a.lineTo(9,12); a.lineTo(13,16); a.lineTo(16,13); a.lineTo(20,18); a.addCircle(15,9,1.5f, Path.Direction.CW); }
+        else if (type == 10) { RectF r = new RectF(4,4,20,20); a.addArc(r,200,140); a.lineTo(19,4); a.addArc(r,20,140); a.lineTo(5,20); }
+        else a.addCircle(12,12,11, Path.Direction.CW);
+        if (type == 3) { Paint t = new Paint(Paint.ANTI_ALIAS_FLAG); t.setColor(Color.YELLOW); t.setTextSize(11); t.setTextAlign(Paint.Align.CENTER); c.drawText("3", 12, 17, t); }
+        c.drawPath(a, q);
+        q.setStyle(Paint.Style.FILL); if (type > 11) q.setColor(0xffff3b30);
+        if (type == 11 || type == 12) c.drawCircle(12,12,9,q);
+        if (type == 13) c.drawRoundRect(new RectF(8,8,16,16), 1.5f, 1.5f, q);
+        c.restore();
+      }
+      public void setAlpha(int a) {} public void setColorFilter(ColorFilter f) {} public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+      public int getIntrinsicWidth() { return px; } public int getIntrinsicHeight() { return px; }
+    };
+    b.setCompoundDrawablesWithIntrinsicBounds(null, d, null, null);
+    b.setPadding(0, dp(8), 0, dp(8));
+  }
   int rotation() {
     int o = info.get(CameraCharacteristics.SENSOR_ORIENTATION);
     return (info.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT ? o - deg + 360 : o + deg) % 360;
@@ -179,7 +210,10 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
   LinearLayout row(LinearLayout p) { LinearLayout l = new LinearLayout(this); p.addView(l); return l; }
   int dp(int v) { return (int)(v * getResources().getDisplayMetrics().density); }
   Button button(LinearLayout p, String s, View.OnClickListener c) {
-    Button b = new Button(this); b.setText(s); b.setTextSize(12); b.setOnClickListener(c);
+    Button b = new Button(this); b.setText(s); b.setTextSize(13); b.setOnClickListener(c);
+    b.setAllCaps(false); b.setSingleLine(true); b.setTextColor(Color.WHITE); b.setMinWidth(0); b.setMinimumWidth(0); b.setPadding(0, 0, 0, 0); b.setStateListAnimator(null);
+    android.graphics.drawable.GradientDrawable mask = new android.graphics.drawable.GradientDrawable(); mask.setColor(Color.WHITE); mask.setCornerRadius(dp(24));
+    b.setBackground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x55ffffff), null, mask));
     p.addView(b, p.getOrientation() == 0 ? new LinearLayout.LayoutParams(0, -2, 1) : new LinearLayout.LayoutParams(-1, -2));
     return b;
   }
@@ -357,7 +391,9 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     }
     try {
       int id = Integer.parseInt(((CameraManager)getSystemService(CAMERA_SERVICE)).getCameraIdList()[camIndex % ((CameraManager)getSystemService(CAMERA_SERVICE)).getCameraIdList().length]);
-      int quality_ = CamcorderProfile.hasProfile(id, CamcorderProfile.QUALITY_1080P) ? CamcorderProfile.QUALITY_1080P
+      boolean legacy = info.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL) == CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY;
+      int quality_ = legacy ? (CamcorderProfile.hasProfile(id, CamcorderProfile.QUALITY_480P) ? CamcorderProfile.QUALITY_480P : CamcorderProfile.QUALITY_LOW)
+        : CamcorderProfile.hasProfile(id, CamcorderProfile.QUALITY_1080P) ? CamcorderProfile.QUALITY_1080P
         : CamcorderProfile.hasProfile(id, CamcorderProfile.QUALITY_720P) ? CamcorderProfile.QUALITY_720P : CamcorderProfile.QUALITY_HIGH;
       recorder = new MediaRecorder();
       recorder.setAudioSource(MediaRecorder.AudioSource.CAMCORDER); recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE);
@@ -373,10 +409,10 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         videoFile = new File(dir, name); recorder.setOutputFile(videoFile.getPath());
       }
       recorder.prepare(); recSurface = recorder.getSurface();
-      session.close(); session = null; busy = true;
+      session.stopRepeating(); session = null; busy = true;
       cam.createCaptureSession(Arrays.asList(surface, recSurface), new CameraCaptureSession.StateCallback() {
         public void onConfigured(CameraCaptureSession s) { runOnUiThread(() -> {
-          try { session = s; recording = true; recorder.start(); update(); videoButton.setText("■"); recUi(true); say("録画中"); }
+          try { session = s; recording = true; recorder.start(); update(); icon(videoButton, 13, 72); recUi(true); say("録画中"); }
           catch (Exception e) { say("録画失敗: " + e); stopVideo(true); }
         }); }
         public void onConfigureFailed(CameraCaptureSession s) { say("この端末では録画設定に失敗しました"); runOnUiThread(() -> stopVideo(true)); }
@@ -386,14 +422,14 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
   void stopVideo(boolean restart) {
     if (recorder == null) return;
     boolean ok = recording; recording = false; busy = false;
-    if (session != null) { session.close(); session = null; }
+    if (session != null) { try { session.stopRepeating(); } catch (Exception e) {} session = null; }
     try { if (ok) recorder.stop(); } catch (RuntimeException e) { ok = false; }
     recorder.release(); recorder = null;
     try { if (file != null) file.close(); } catch (IOException e) { ok = false; }
     if (!ok) { if (videoUri != null) getContentResolver().delete(videoUri, null, null); if (videoFile != null) videoFile.delete(); }
     else if (videoFile != null) MediaScannerConnection.scanFile(this, new String[]{videoFile.getPath()}, null, null);
     if (ok && videoUri != null) { lastUri = videoUri; lastType = "video/*"; }
-    file = null; videoUri = null; videoFile = null; videoButton.setText("●"); recUi(false);
+    file = null; videoUri = null; videoFile = null; icon(videoButton, videoMode ? 12 : 11, 72); recUi(false);
     if (ok) say("動画を保存しました");
     if (restart) start();
   }
