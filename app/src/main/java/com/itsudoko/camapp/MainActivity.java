@@ -34,6 +34,11 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
 
   public void onCreate(Bundle state) {
     super.onCreate(state);
+    final Thread.UncaughtExceptionHandler old = Thread.getDefaultUncaughtExceptionHandler();
+    Thread.setDefaultUncaughtExceptionHandler((th, ex) -> {
+      getPreferences(0).edit().putString("crash", Build.MODEL + " Android " + Build.VERSION.RELEASE + "\n" + Log.getStackTraceString(ex)).commit();
+      old.uncaughtException(th, ex);
+    });
     getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     SharedPreferences pref = getPreferences(0); merge = pref.getBoolean("merge", false); bright = pref.getBoolean("bright", true); sharp = pref.getBoolean("sharp", true); volZoom = pref.getBoolean("vol", false); lefty = pref.getBoolean("left", false);
     HandlerThread t = new HandlerThread("cam"); t.start(); handler = new Handler(t.getLooper());
@@ -97,8 +102,14 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
       if (o < 0 || recording) return; int d = (o+45)/90*90%360;
       if (d != deg) { deg = d; for (View i : icons) i.setRotation(d == 270 ? 90 : -d); }
     }};
-    for (LinearLayout l : new LinearLayout[]{modes, kinds, chips, tools}) for (int i = 0; i < l.getChildCount(); i++) { Button c = (Button)l.getChildAt(i); c.setMinHeight(dp(72)); c.setMinimumHeight(dp(72)); c.setTextSize(15); }
+    for (LinearLayout l : new LinearLayout[]{modes, kinds, chips, tools}) for (int i = 0; i < l.getChildCount(); i++) { Button c = (Button)l.getChildAt(i); c.setMinHeight(dp(36)); c.setMinimumHeight(dp(36)); c.setTextSize(14); }
     setContentView(root); mode(false);
+    final String crash = pref.getString("crash", null);
+    if (crash != null) {
+      pref.edit().remove("crash").apply();
+      new AlertDialog.Builder(this).setTitle("前回のエラー").setMessage(crash).setNegativeButton("閉じる", null)
+        .setPositiveButton("コピー", (x, w) -> ((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("crash", crash))).show();
+    }
   }
   SeekBar bar(int max) {
     SeekBar b = new SeekBar(this); b.setMax(max); b.setPadding(dp(16), dp(10), dp(16), dp(10)); panel.addView(b);
@@ -278,12 +289,16 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
       }, handler);
     } catch (Exception e) { opening = false; say("起動失敗: " + e.getMessage()); }
   }
+  float sensorAspect() {
+    Rect a = info.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+    return (float)a.width()/a.height();
+  }
   Size pick(Size[] all, int max) {
     Size best = null, small = all[0];
     for (Size s : all) {
       int a = s.getWidth()*s.getHeight();
       if (a < small.getWidth()*small.getHeight()) small = s;
-      if (a <= max && s.getWidth()*3 == s.getHeight()*4 && (best == null || a > best.getWidth()*best.getHeight())) best = s;
+      if (a <= max && Math.abs((float)s.getWidth()/s.getHeight() - sensorAspect()) < 0.03f && (best == null || a > best.getWidth()*best.getHeight())) best = s;
     }
     return best != null ? best : small;
   }
@@ -456,11 +471,11 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
   void shoot() {
     if (session == null) { busy = false; return; }
     try {
-      int n = merge ? (legacy() ? 4 : 8) : 1; frames.clear(); expected = n;
+      int n = merge && !legacy() ? 8 : 1; frames.clear(); expected = n;
       CaptureRequest.Builder q = request(CameraDevice.TEMPLATE_STILL_CAPTURE, reader.getSurface());
       q.set(CaptureRequest.JPEG_QUALITY, (byte)97);
       if (!merge && !bright && !sharp) q.set(CaptureRequest.JPEG_ORIENTATION, rotation());
-      say("撮影中… 動かさないでください");
+      say(merge && legacy() ? "この機種は合成に未対応のため1枚で撮影します" : "撮影中… 動かさないでください");
       still = q.build();
       stillCallback = new CameraCaptureSession.CaptureCallback() {
         public void onCaptureFailed(CameraCaptureSession s, CaptureRequest r, CaptureFailure f) { expected = legacy() ? frames.size() : expected-1; finishIfReady(); }
@@ -507,6 +522,6 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
       + "\n手動露出: " + manualSensor() + "\n手動フォーカス: " + (minFocus() > 0)
       + "\nISO: " + info.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
       + "\n露光時間(ns): " + info.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
-      + "\n撮影サイズ: " + size).setPositiveButton("OK", null).show();
+      + "\n撮影サイズ: " + size + "\nプレビュー: " + preview + " / 表示: " + view.getWidth() + "x" + view.getHeight() + "\nセンサー: " + info.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)).setPositiveButton("OK", null).show();
   }
 }
