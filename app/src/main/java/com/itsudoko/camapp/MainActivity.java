@@ -3,6 +3,7 @@ import android.app.*;
 import android.content.*;
 import android.graphics.*;
 import android.hardware.camera2.*;
+import android.hardware.camera2.params.MeteringRectangle;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.media.*;
 import android.net.Uri;
@@ -20,6 +21,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
   CameraCharacteristics info; ImageReader reader; Surface surface; Handler handler;
   Size size, preview; int camIndex = 0; boolean pro, manualFocus, afLock, torch, quality = true, timer, busy;
   final List<byte[]> frames = new ArrayList<>(); int expected;
+  boolean opening, manualExp, peaking; float tapX = -1, tapY; int lastIso = 400, awb = 1; long lastExp = 20000000L; ImageView peak;
 
   public void onCreate(Bundle b) {
     super.onCreate(b);
@@ -31,24 +33,37 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
       Paint p = new Paint(); p.setColor(0x88ffffff);
       for (int i = 1; i < 3; i++) { c.drawLine(getWidth()*i/3f, 0, getWidth()*i/3f, getHeight(), p); c.drawLine(0, getHeight()*i/3f, getWidth(), getHeight()*i/3f, p); }
     }};
-    grid.setVisibility(View.GONE); box.addView(view); box.addView(grid);
+    grid.setVisibility(View.GONE); peak = new ImageView(this); peak.setScaleType(ImageView.ScaleType.FIT_XY);
+    box.addView(view); box.addView(peak); box.addView(grid);
+    view.setOnTouchListener((v, e) -> { if (e.getAction() == MotionEvent.ACTION_UP) tap(e.getX()/v.getWidth(), e.getY()/v.getHeight()); return true; });
     root.addView(box, new LinearLayout.LayoutParams(-1, 0, 1));
     status = new TextView(this); root.addView(status);
     LinearLayout panel = column();
     zoom = slider(panel, "ズーム"); power = slider(panel, "処理の強さ"); power.setProgress(500);
     proPanel = column(); proPanel.setVisibility(View.GONE); panel.addView(proPanel);
+    LinearLayout p1 = row(proPanel);
+    button(p1, "露出:自動", v -> {
+      if (info == null || !manualSensor()) { say("この端末(カメラ)は手動露出に非対応です。露出補正を使ってください"); return; }
+      manualExp = !manualExp; ((Button)v).setText(manualExp ? "露出:手動" : "露出:自動");
+      if (manualExp) setExposureSliders();
+      sliders(); update(); });
+    button(p1, "WB:オート", v -> nextAwb((Button)v));
+    button(p1, "拡大", v -> { float z = view.getScaleX() > 1 ? 1 : 3; for (View x : new View[]{view, peak}) { x.setScaleX(z); x.setScaleY(z); } });
+    button(p1, "ピーキング", v -> { peaking = !peaking; peak.setImageBitmap(null); view.removeCallbacks(peakTask); if (peaking) view.post(peakTask); });
     focus = slider(proPanel, "手動フォーカス(左=遠)"); iso = slider(proPanel, "ISO");
     shutter = slider(proPanel, "シャッター速度"); ev = slider(proPanel, "露出補正"); ev.setProgress(500);
     iso.setProgress(300); shutter.setProgress(700);
     ScrollView sc = new ScrollView(this); sc.addView(panel);
-    root.addView(sc, new LinearLayout.LayoutParams(-1, dp(150)));
+    root.addView(sc, new LinearLayout.LayoutParams(-1, dp(220)));
     LinearLayout r1 = row(root), r2 = row(root);
     button(r1, "おまかせ", v -> { pro = !pro; ((Button)v).setText(pro ? "プロ" : "おまかせ");
-      proPanel.setVisibility(pro ? View.VISIBLE : View.GONE); if (!pro) manualFocus = false; update(); });
+      proPanel.setVisibility(pro ? View.VISIBLE : View.GONE);
+      if (!pro) { manualFocus = peaking = false; peak.setImageBitmap(null); view.setScaleX(1); view.setScaleY(1); peak.setScaleX(1); peak.setScaleY(1); }
+      sliders(); update(); });
     button(r1, "画質優先", v -> { quality = !quality; ((Button)v).setText(quality ? "画質優先" : "速度優先"); });
     button(r1, "AF固定", v -> lockFocus());
     button(r1, "∞", v -> { if (minFocus() > 0) { manualFocus = true; focus.setProgress(0); update(); } else say("この端末は手動フォーカス非対応"); });
-    button(r2, "切替", v -> { if (busy) return; camIndex++; afLock = manualFocus = false; close(); open(); });
+    button(r2, "切替", v -> { if (busy) return; camIndex++; afLock = manualFocus = false; tapX = -1; close(); open(); });
     button(r2, "ライト", v -> { torch = !torch; update(); });
     button(r2, "タイマー", v -> { timer = !timer; say(timer ? "3秒タイマー ON" : "タイマー OFF"); });
     button(r2, "枠線", v -> grid.setVisibility(grid.getVisibility() == View.GONE ? View.VISIBLE : View.GONE));
@@ -84,7 +99,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
   public void onRequestPermissionsResult(int c, String[] p, int[] r) { if (checkSelfPermission(android.Manifest.permission.CAMERA) == 0) open(); else say("カメラの許可が必要です"); }
 
   void open() {
-    if (cam != null) return;
+    if (cam != null || opening) return;
     if (Build.VERSION.SDK_INT >= 23 && checkSelfPermission(android.Manifest.permission.CAMERA) != 0) {
       requestPermissions(new String[]{android.Manifest.permission.CAMERA, android.Manifest.permission.WRITE_EXTERNAL_STORAGE}, 1); return;
     }
@@ -106,12 +121,14 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
       int w = Math.min(bw, bh * preview.getHeight() / preview.getWidth());
       view.setLayoutParams(new FrameLayout.LayoutParams(w, w * preview.getWidth() / preview.getHeight(), Gravity.CENTER));
       grid.setLayoutParams(new FrameLayout.LayoutParams(w, w * preview.getWidth() / preview.getHeight(), Gravity.CENTER));
+      peak.setLayoutParams(new FrameLayout.LayoutParams(view.getLayoutParams().width, view.getLayoutParams().height, Gravity.CENTER));
+      opening = true;
       m.openCamera(id, new CameraDevice.StateCallback() {
-        public void onOpened(CameraDevice c) { cam = c; start(); }
-        public void onDisconnected(CameraDevice c) { c.close(); cam = null; }
-        public void onError(CameraDevice c, int e) { c.close(); cam = null; say("カメラエラー " + e); }
+        public void onOpened(CameraDevice c) { opening = false; cam = c; runOnUiThread(() -> sliders()); start(); }
+        public void onDisconnected(CameraDevice c) { opening = false; c.close(); cam = null; }
+        public void onError(CameraDevice c, int e) { opening = false; c.close(); cam = null; say("カメラエラー " + e); }
       }, handler);
-    } catch (Exception e) { say("起動失敗: " + e.getMessage()); }
+    } catch (Exception e) { opening = false; say("起動失敗: " + e.getMessage()); }
   }
   Size pick(Size[] all, int max) {
     Size best = null, small = all[0];
@@ -132,7 +149,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
       }, handler);
     } catch (Exception e) { say(e.getMessage()); }
   }
-  void close() { if (cam != null) cam.close(); cam = null; session = null; if (reader != null) reader.close(); reader = null; busy = false; }
+  void close() { opening = false; if (cam != null) cam.close(); cam = null; session = null; if (reader != null) reader.close(); reader = null; busy = false; }
 
   float minFocus() { Float f = info == null ? null : info.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE); return f == null ? 0 : f; }
   boolean manualSensor() {
@@ -144,7 +161,8 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     CaptureRequest.Builder q = cam.createCaptureRequest(template); q.addTarget(target);
     if (manualFocus && minFocus() > 0) { q.set(CaptureRequest.CONTROL_AF_MODE, 0); q.set(CaptureRequest.LENS_FOCUS_DISTANCE, minFocus()*focus.getProgress()/1000f); }
     else q.set(CaptureRequest.CONTROL_AF_MODE, afLock ? CaptureRequest.CONTROL_AF_MODE_AUTO : CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
-    if (pro && manualSensor()) {
+    q.set(CaptureRequest.CONTROL_AWB_MODE, pro ? awb : 1);
+    if (pro && manualExp && manualSensor()) {
       Range<Integer> i = info.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
       Range<Long> e = info.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
       long max = Math.min(e.getUpper(), 500000000L);
@@ -152,7 +170,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
       q.set(CaptureRequest.CONTROL_AE_MODE, 0);
       q.set(CaptureRequest.SENSOR_SENSITIVITY, i.getLower() + (i.getUpper()-i.getLower())*iso.getProgress()/1000);
       q.set(CaptureRequest.SENSOR_EXPOSURE_TIME, ns);
-      say("手動露出 " + ns/1000000.0 + "ms");
+      say("ISO " + q.get(CaptureRequest.SENSOR_SENSITIVITY) + " / " + String.format(Locale.US, "%.1f", ns/1000000.0) + "ms");
     } else if (pro) {
       Range<Integer> r = info.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE);
       q.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, r.getLower() + (r.getUpper()-r.getLower())*ev.getProgress()/1000);
@@ -162,11 +180,25 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     float z = 1 + (info.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)-1)*zoom.getProgress()/1000f;
     int w = (int)(a.width()/z), h = (int)(a.height()/z), x = (a.width()-w)/2, y = (a.height()-h)/2;
     q.set(CaptureRequest.SCALER_CROP_REGION, new Rect(x, y, x+w, y+h));
+    if (tapX >= 0) {
+      int o = info.get(CameraCharacteristics.SENSOR_ORIENTATION);
+      float px = info.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT ? 1-tapX : tapX;
+      float sx = o == 270 ? 1-tapY : tapY, sy = o == 270 ? px : 1-px;
+      int side = w/10, rx = x + Math.max(0, Math.min(w-side, (int)(sx*w) - side/2)), ry = y + Math.max(0, Math.min(h-side, (int)(sy*h) - side/2));
+      MeteringRectangle[] area = { new MeteringRectangle(rx, ry, side, side, 1000) };
+      if (info.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) > 0) q.set(CaptureRequest.CONTROL_AF_REGIONS, area);
+      if (info.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) > 0) q.set(CaptureRequest.CONTROL_AE_REGIONS, area);
+    }
     return q;
   }
   void update() {
     if (session == null) return;
-    try { session.setRepeatingRequest(request(CameraDevice.TEMPLATE_PREVIEW, surface).build(), null, handler); }
+    try { session.setRepeatingRequest(request(CameraDevice.TEMPLATE_PREVIEW, surface).build(), new CameraCaptureSession.CaptureCallback() {
+      public void onCaptureCompleted(CameraCaptureSession s, CaptureRequest r, TotalCaptureResult t) {
+        Integer i = t.get(CaptureResult.SENSOR_SENSITIVITY); Long e = t.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+        if (!manualExp && i != null && e != null) { lastIso = i; lastExp = e; }
+      }
+    }, handler); }
     catch (Exception e) { say(e.getMessage()); }
   }
   void lockFocus() {
@@ -179,6 +211,48 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     } catch (Exception e) { say(e.getMessage()); }
     say(afLock ? "AF固定 ON" : "AF固定 OFF");
   }
+  void tap(float x, float y) {
+    if (session == null || busy) return;
+    tapX = x; tapY = y; manualFocus = false; afLock = true; update();
+    try {
+      CaptureRequest.Builder q = request(CameraDevice.TEMPLATE_PREVIEW, surface);
+      q.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL); session.capture(q.build(), null, handler);
+      q.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START); session.capture(q.build(), null, handler);
+    } catch (Exception e) { say(e.getMessage()); }
+    say(manualExp && pro ? "タップ位置にピント(露出は手動のまま)" : "タップ位置にピントと露出を合わせます");
+  }
+  void setExposureSliders() {
+    Range<Integer> i = info.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
+    Range<Long> e = info.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
+    long max = Math.min(e.getUpper(), 500000000L);
+    iso.setProgress((int)(1000L*(lastIso - i.getLower())/Math.max(1, i.getUpper()-i.getLower())));
+    shutter.setProgress((int)(1000*Math.log((double)lastExp/e.getLower())/Math.log((double)max/e.getLower())));
+  }
+  void sliders() {
+    boolean m = manualExp && info != null && manualSensor();
+    show(iso, m); show(shutter, m); show(ev, !m); show(focus, info == null || minFocus() > 0);
+  }
+  void show(SeekBar b, boolean on) {
+    ViewGroup p = (ViewGroup)b.getParent(); int v = on ? View.VISIBLE : View.GONE;
+    b.setVisibility(v); p.getChildAt(p.indexOfChild(b)-1).setVisibility(v);
+  }
+  void nextAwb(Button b) {
+    if (info == null) return;
+    int[] ok = info.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES); int[] order = {1, 5, 6, 2, 3};
+    String[] names = {"オート", "晴天", "曇り", "電球", "蛍光灯"}; int k = 0;
+    for (int i = 0; i < 5; i++) if (order[i] == awb) k = i;
+    for (int n = 1; n <= 5; n++) { int j = (k+n)%5; for (int a : ok) if (a == order[j]) { awb = order[j]; b.setText("WB:" + names[j]); update(); return; } }
+  }
+  final Runnable peakTask = new Runnable() { public void run() {
+    if (!peaking) return;
+    Bitmap src = view.getBitmap(360, 480);
+    if (src != null) {
+      int w = 360, h = 480; int[] a = new int[w*h], out = new int[w*h]; src.getPixels(a, 0, w, 0, 0, w, h); src.recycle();
+      for (int i = 0; i < w*(h-1)-1; i++) { int g = a[i]>>8&255; if (Math.abs(g-(a[i+1]>>8&255)) + Math.abs(g-(a[i+w]>>8&255)) > 36) out[i] = 0xffff2020; }
+      peak.setImageBitmap(Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888));
+    }
+    view.postDelayed(this, 250);
+  }};
   void shoot() {
     if (session == null) { busy = false; return; }
     try {
