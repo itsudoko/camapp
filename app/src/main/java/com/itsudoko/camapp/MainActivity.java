@@ -39,6 +39,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     proPanel = column(); proPanel.setVisibility(View.GONE); panel.addView(proPanel);
     focus = slider(proPanel, "手動フォーカス(左=遠)"); iso = slider(proPanel, "ISO");
     shutter = slider(proPanel, "シャッター速度"); ev = slider(proPanel, "露出補正"); ev.setProgress(500);
+    iso.setProgress(300); shutter.setProgress(700);
     ScrollView sc = new ScrollView(this); sc.addView(panel);
     root.addView(sc, new LinearLayout.LayoutParams(-1, dp(150)));
     LinearLayout r1 = row(root), r2 = row(root);
@@ -104,7 +105,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
       int bw = view.getWidth(), bh = ((View)view.getParent()).getHeight();
       int w = Math.min(bw, bh * preview.getHeight() / preview.getWidth());
       view.setLayoutParams(new FrameLayout.LayoutParams(w, w * preview.getWidth() / preview.getHeight(), Gravity.CENTER));
-      grid.setLayoutParams(new FrameLayout.LayoutParams(view.getLayoutParams()));
+      grid.setLayoutParams(new FrameLayout.LayoutParams(w, w * preview.getWidth() / preview.getHeight(), Gravity.CENTER));
       m.openCamera(id, new CameraDevice.StateCallback() {
         public void onOpened(CameraDevice c) { cam = c; start(); }
         public void onDisconnected(CameraDevice c) { c.close(); cam = null; }
