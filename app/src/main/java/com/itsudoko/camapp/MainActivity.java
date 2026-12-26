@@ -22,6 +22,9 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
   Size size, preview; int camIndex = 0; boolean pro, manualFocus, afLock, torch, quality = true, timer, busy;
   final List<byte[]> frames = new ArrayList<>(); int expected;
   boolean opening, manualExp, peaking; float tapX = -1, tapY; int lastIso = 400, awb = 1; long lastExp = 20000000L; ImageView peak;
+  float lastFocus = -1, ringX = -1, ringY; View ring; Button shutterButton, videoButton;
+  boolean recording; MediaRecorder recorder; Surface recSurface; ParcelFileDescriptor file; Uri videoUri; File videoFile;
+  final Runnable hideRing = () -> { ringX = -1; ring.invalidate(); };
 
   public void onCreate(Bundle b) {
     super.onCreate(b);
@@ -34,8 +37,18 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
       for (int i = 1; i < 3; i++) { c.drawLine(getWidth()*i/3f, 0, getWidth()*i/3f, getHeight(), p); c.drawLine(0, getHeight()*i/3f, getWidth(), getHeight()*i/3f, p); }
     }};
     grid.setVisibility(View.GONE); peak = new ImageView(this); peak.setScaleType(ImageView.ScaleType.FIT_XY);
-    box.addView(view); box.addView(peak); box.addView(grid);
-    view.setOnTouchListener((v, e) -> { if (e.getAction() == MotionEvent.ACTION_UP) tap(e.getX()/v.getWidth(), e.getY()/v.getHeight()); return true; });
+    ring = new View(this) { protected void onDraw(Canvas c) {
+      if (ringX < 0) return;
+      Paint q = new Paint(Paint.ANTI_ALIAS_FLAG); q.setStyle(Paint.Style.STROKE); q.setStrokeWidth(dp(2)); q.setColor(0xccffffff);
+      c.drawCircle(ringX, ringY, dp(28), q);
+    }};
+    box.addView(view); box.addView(peak); box.addView(grid); box.addView(ring);
+    view.setOnTouchListener((v, e) -> { if (e.getAction() == MotionEvent.ACTION_UP) {
+      tap(e.getX()/v.getWidth(), e.getY()/v.getHeight());
+      ringX = v.getLeft() + v.getWidth()/2f + (e.getX() - v.getWidth()/2f)*v.getScaleX();
+      ringY = v.getTop() + v.getHeight()/2f + (e.getY() - v.getHeight()/2f)*v.getScaleY();
+      ring.invalidate(); ring.removeCallbacks(hideRing); ring.postDelayed(hideRing, 1500);
+    } return true; });
     root.addView(box, new LinearLayout.LayoutParams(-1, 0, 1));
     status = new TextView(this); root.addView(status);
     LinearLayout panel = column();
@@ -45,7 +58,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     button(p1, "露出:自動", v -> {
       if (info == null || !manualSensor()) { say("この端末(カメラ)は手動露出に非対応です。露出補正を使ってください"); return; }
       manualExp = !manualExp; ((Button)v).setText(manualExp ? "露出:手動" : "露出:自動");
-      if (manualExp) setExposureSliders();
+      if (manualExp) { setExposureSliders(); holdFocus(); }
       sliders(); update(); });
     button(p1, "WB:オート", v -> nextAwb((Button)v));
     button(p1, "拡大", v -> { float z = view.getScaleX() > 1 ? 1 : 3; for (View x : new View[]{view, peak}) { x.setScaleX(z); x.setScaleY(z); } });
@@ -63,12 +76,16 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     button(r1, "画質優先", v -> { quality = !quality; ((Button)v).setText(quality ? "画質優先" : "速度優先"); });
     button(r1, "AF固定", v -> lockFocus());
     button(r1, "∞", v -> { if (minFocus() > 0) { manualFocus = true; focus.setProgress(0); update(); } else say("この端末は手動フォーカス非対応"); });
-    button(r2, "切替", v -> { if (busy) return; camIndex++; afLock = manualFocus = false; tapX = -1; close(); open(); });
+    button(r2, "切替", v -> { if (busy) return; if (recording) return; camIndex++; afLock = manualFocus = false; tapX = -1; close(); open(); });
     button(r2, "ライト", v -> { torch = !torch; update(); });
     button(r2, "タイマー", v -> { timer = !timer; say(timer ? "3秒タイマー ON" : "タイマー OFF"); });
     button(r2, "枠線", v -> grid.setVisibility(grid.getVisibility() == View.GONE ? View.VISIBLE : View.GONE));
     button(r2, "診断", v -> diagnose());
-    button(root, "●  撮影", v -> { if (busy) return; busy = true; if (timer) { say("3秒後に撮影"); handler.postDelayed(this::shoot, 3000); } else shoot(); });
+    LinearLayout r3 = row(root);
+    button(r3, "● 録画", v -> { if (recording) stopVideo(true); else startVideo(); });
+    videoButton = (Button)r3.getChildAt(0);
+    button(r3, "● 撮影", v -> { if (busy || recording) return; busy = true; if (timer) { say("3秒後に撮影"); handler.postDelayed(this::shoot, 3000); } else shoot(); });
+    shutterButton = (Button)r3.getChildAt(1);
     setContentView(root);
   }
 
@@ -83,7 +100,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     TextView t = new TextView(this); t.setText(name); p.addView(t);
     SeekBar s = new SeekBar(this); s.setMax(1000); p.addView(s);
     s.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-      public void onProgressChanged(SeekBar x, int v, boolean user) { if (user) { if (x == focus) manualFocus = true; if (x != power) update(); } }
+      public void onProgressChanged(SeekBar x, int v, boolean user) { if (user) { if (x == focus) manualFocus = true; if (x == iso || x == shutter) holdFocus(); if (x != power) update(); } }
       public void onStartTrackingTouch(SeekBar x) {} public void onStopTrackingTouch(SeekBar x) {}
     });
     return s;
@@ -149,7 +166,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
       }, handler);
     } catch (Exception e) { say(e.getMessage()); }
   }
-  void close() { opening = false; if (cam != null) cam.close(); cam = null; session = null; if (reader != null) reader.close(); reader = null; busy = false; }
+  void close() { stopVideo(false); opening = false; if (cam != null) cam.close(); cam = null; session = null; if (reader != null) reader.close(); reader = null; busy = false; }
 
   float minFocus() { Float f = info == null ? null : info.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE); return f == null ? 0 : f; }
   boolean manualSensor() {
@@ -159,6 +176,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
   }
   CaptureRequest.Builder request(int template, Surface target) throws CameraAccessException {
     CaptureRequest.Builder q = cam.createCaptureRequest(template); q.addTarget(target);
+    if (recording) q.addTarget(recSurface);
     if (manualFocus && minFocus() > 0) { q.set(CaptureRequest.CONTROL_AF_MODE, 0); q.set(CaptureRequest.LENS_FOCUS_DISTANCE, minFocus()*focus.getProgress()/1000f); }
     else q.set(CaptureRequest.CONTROL_AF_MODE, afLock ? CaptureRequest.CONTROL_AF_MODE_AUTO : CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
     q.set(CaptureRequest.CONTROL_AWB_MODE, pro ? awb : 1);
@@ -170,6 +188,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
       q.set(CaptureRequest.CONTROL_AE_MODE, 0);
       q.set(CaptureRequest.SENSOR_SENSITIVITY, i.getLower() + (i.getUpper()-i.getLower())*iso.getProgress()/1000);
       q.set(CaptureRequest.SENSOR_EXPOSURE_TIME, ns);
+      label(iso, "▼ ISO: " + q.get(CaptureRequest.SENSOR_SENSITIVITY)); label(shutter, "▼ シャッター速度: " + String.format(Locale.US, "%.1fms", ns/1000000.0));
       say("ISO " + q.get(CaptureRequest.SENSOR_SENSITIVITY) + " / " + String.format(Locale.US, "%.1f", ns/1000000.0) + "ms");
     } else if (pro) {
       Range<Integer> r = info.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE);
@@ -197,6 +216,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
       public void onCaptureCompleted(CameraCaptureSession s, CaptureRequest r, TotalCaptureResult t) {
         Integer i = t.get(CaptureResult.SENSOR_SENSITIVITY); Long e = t.get(CaptureResult.SENSOR_EXPOSURE_TIME);
         if (!manualExp && i != null && e != null) { lastIso = i; lastExp = e; }
+        Float f = t.get(CaptureResult.LENS_FOCUS_DISTANCE); if (f != null) lastFocus = f;
       }
     }, handler); }
     catch (Exception e) { say(e.getMessage()); }
@@ -253,6 +273,66 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     }
     view.postDelayed(this, 250);
   }};
+  void label(SeekBar b, String text) { ViewGroup p = (ViewGroup)b.getParent(); ((TextView)p.getChildAt(p.indexOfChild(b)-1)).setText(text); }
+  void holdFocus() {
+    if (manualFocus || afLock) return;
+    if (minFocus() > 0 && lastFocus >= 0) { manualFocus = true; focus.setProgress((int)(1000*lastFocus/minFocus())); }
+    else afLock = true;
+  }
+  public boolean onKeyDown(int k, KeyEvent e) {
+    if (k == KeyEvent.KEYCODE_VOLUME_UP || k == KeyEvent.KEYCODE_VOLUME_DOWN || k == KeyEvent.KEYCODE_CAMERA) {
+      if (e.getRepeatCount() == 0) (recording ? videoButton : shutterButton).performClick();
+      return true;
+    }
+    if (k == KeyEvent.KEYCODE_FOCUS) { if (e.getRepeatCount() == 0 && !afLock) lockFocus(); return true; }
+    return super.onKeyDown(k, e);
+  }
+  void startVideo() {
+    if (session == null || busy) return;
+    if (Build.VERSION.SDK_INT >= 23 && checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != 0) {
+      requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, 2); say("マイクを許可してから、もう一度録画を押してください"); return;
+    }
+    try {
+      int id = Integer.parseInt(((CameraManager)getSystemService(CAMERA_SERVICE)).getCameraIdList()[camIndex % ((CameraManager)getSystemService(CAMERA_SERVICE)).getCameraIdList().length]);
+      int quality_ = CamcorderProfile.hasProfile(id, CamcorderProfile.QUALITY_1080P) ? CamcorderProfile.QUALITY_1080P
+        : CamcorderProfile.hasProfile(id, CamcorderProfile.QUALITY_720P) ? CamcorderProfile.QUALITY_720P : CamcorderProfile.QUALITY_HIGH;
+      recorder = new MediaRecorder();
+      recorder.setAudioSource(MediaRecorder.AudioSource.CAMCORDER); recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE);
+      recorder.setProfile(CamcorderProfile.get(id, quality_));
+      recorder.setOrientationHint(info.get(CameraCharacteristics.SENSOR_ORIENTATION));
+      String name = "CamApp_" + System.currentTimeMillis() + ".mp4";
+      if (Build.VERSION.SDK_INT >= 29) {
+        ContentValues v = new ContentValues(); v.put("_display_name", name); v.put("mime_type", "video/mp4"); v.put("relative_path", "Movies/CamApp");
+        videoUri = getContentResolver().insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, v);
+        file = getContentResolver().openFileDescriptor(videoUri, "rw"); recorder.setOutputFile(file.getFileDescriptor());
+      } else {
+        File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "CamApp"); dir.mkdirs();
+        videoFile = new File(dir, name); recorder.setOutputFile(videoFile.getPath());
+      }
+      recorder.prepare(); recSurface = recorder.getSurface();
+      session.close(); session = null; busy = true;
+      cam.createCaptureSession(Arrays.asList(surface, recSurface), new CameraCaptureSession.StateCallback() {
+        public void onConfigured(CameraCaptureSession s) { runOnUiThread(() -> {
+          try { session = s; recording = true; recorder.start(); update(); videoButton.setText("■ 停止"); say("録画中"); }
+          catch (Exception e) { say("録画失敗: " + e); stopVideo(true); }
+        }); }
+        public void onConfigureFailed(CameraCaptureSession s) { say("この端末では録画設定に失敗しました"); runOnUiThread(() -> stopVideo(true)); }
+      }, handler);
+    } catch (Exception e) { say("録画失敗: " + e); stopVideo(true); }
+  }
+  void stopVideo(boolean restart) {
+    if (recorder == null) return;
+    boolean ok = recording; recording = false; busy = false;
+    if (session != null) { session.close(); session = null; }
+    try { if (ok) recorder.stop(); } catch (RuntimeException e) { ok = false; }
+    recorder.release(); recorder = null;
+    try { if (file != null) file.close(); } catch (IOException e) { ok = false; }
+    if (!ok) { if (videoUri != null) getContentResolver().delete(videoUri, null, null); if (videoFile != null) videoFile.delete(); }
+    else if (videoFile != null) MediaScannerConnection.scanFile(this, new String[]{videoFile.getPath()}, null, null);
+    file = null; videoUri = null; videoFile = null; videoButton.setText("● 録画");
+    if (ok) say("動画を保存しました");
+    if (restart) start();
+  }
   void shoot() {
     if (session == null) { busy = false; return; }
     try {
