@@ -180,6 +180,9 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     SeekBar b = new SeekBar(this); b.setMax(1000); b.setProgress(power.getProgress()); l.addView(b);
     button(l, "音量ボタン: " + (volZoom ? "ズーム" : "撮影"), v -> { volZoom = !volZoom; ((Button)v).setText("音量ボタン: " + (volZoom ? "ズーム" : "撮影")); pref.edit().putBoolean("vol", volZoom).apply(); });
     button(l, "左右反転: " + (lefty ? "ON" : "OFF"), v -> { pref.edit().putBoolean("left", !lefty).apply(); recreate(); });
+    button(l, "プレビューの縦伸ばし: " + pref.getInt("stretch", 100) + "%", v -> {
+      int n = pref.getInt("stretch", 100) + 5; if (n > 140) n = 100;
+      pref.edit().putInt("stretch", n).apply(); ((Button)v).setText("プレビューの縦伸ばし: " + n + "%"); if (!recording && !busy) { close(); view.postDelayed(this::open, 500); } });
     button(l, "端末診断", v -> diagnose());
     new AlertDialog.Builder(this).setTitle("設定").setView(l).setPositiveButton("閉じる", null)
       .setOnDismissListener(d -> { power.setProgress(b.getProgress()); pref.edit().putInt("power", b.getProgress()).apply(); }).show();
@@ -249,7 +252,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
   public void onSurfaceTextureAvailable(SurfaceTexture s, int w, int h) { open(); }
   public void onSurfaceTextureSizeChanged(SurfaceTexture s, int w, int h) {
     if (preview == null) return;
-    s.setDefaultBufferSize(preview.getWidth(), preview.getHeight()); if (cam != null && !recording && !busy) start();
+    s.setDefaultBufferSize(preview.getWidth(), preview.getHeight());
   }
   public boolean onSurfaceTextureDestroyed(SurfaceTexture s) { return true; }
   public void onSurfaceTextureUpdated(SurfaceTexture s) {}
@@ -267,6 +270,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
       StreamConfigurationMap map = info.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
       size = pick(map.getOutputSizes(ImageFormat.JPEG), 5100000);
       preview = pick(map.getOutputSizes(SurfaceTexture.class), 1600000);
+      if (legacy()) for (Size c : map.getOutputSizes(SurfaceTexture.class)) if (c.getWidth() == 1280 && c.getHeight() == 960) preview = c;
       reader = ImageReader.newInstance(size.getWidth(), size.getHeight(), ImageFormat.JPEG, 10);
       reader.setOnImageAvailableListener(r -> {
         try (Image i = r.acquireNextImage()) {
@@ -277,13 +281,14 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         finishIfReady();
       }, handler);
       int bw = view.getWidth(), bh = ((View)view.getParent()).getHeight();
-      int w = Math.min(bw, bh * preview.getHeight() / preview.getWidth());
-      view.setLayoutParams(new FrameLayout.LayoutParams(w, w * preview.getWidth() / preview.getHeight(), Gravity.CENTER));
-      grid.setLayoutParams(new FrameLayout.LayoutParams(w, w * preview.getWidth() / preview.getHeight(), Gravity.CENTER));
+      float k = getPreferences(0).getInt("stretch", 100)/100f;
+      int w = Math.min(bw, (int)(bh * preview.getHeight() / (preview.getWidth()*k)));
+      view.setLayoutParams(new FrameLayout.LayoutParams(w, (int)(w * k * preview.getWidth() / preview.getHeight()), Gravity.CENTER));
+      grid.setLayoutParams(new FrameLayout.LayoutParams(view.getLayoutParams().width, view.getLayoutParams().height, Gravity.CENTER));
       peak.setLayoutParams(new FrameLayout.LayoutParams(view.getLayoutParams().width, view.getLayoutParams().height, Gravity.CENTER));
       opening = true;
       m.openCamera(id, new CameraDevice.StateCallback() {
-        public void onOpened(CameraDevice c) { opening = false; cam = c; runOnUiThread(() -> sliders()); start(); }
+        public void onOpened(CameraDevice c) { opening = false; cam = c; view.postDelayed(() -> { sliders(); if (cam == c) start(); }, 200); }
         public void onDisconnected(CameraDevice c) { opening = false; c.close(); cam = null; }
         public void onError(CameraDevice c, int e) { opening = false; busy = false; session = null; c.close(); cam = null; say("カメラエラー " + e); }
       }, handler);
@@ -308,7 +313,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
       surface = new Surface(t);
       cam.createCaptureSession(Arrays.asList(surface, reader.getSurface()), new CameraCaptureSession.StateCallback() {
         public void onConfigured(CameraCaptureSession s) { session = s; update(); }
-        public void onConfigureFailed(CameraCaptureSession s) { say("カメラ設定に失敗"); }
+        public void onConfigureFailed(CameraCaptureSession s) { session = null; busy = false; say("カメラ設定に失敗(切替ボタンで再試行できます)"); }
       }, handler);
     } catch (Exception e) { say(e.getMessage()); }
   }
@@ -466,7 +471,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     if (ok && videoUri != null) { lastUri = videoUri; lastType = "video/*"; }
     file = null; videoUri = null; videoFile = null; icon(videoButton, videoMode ? 12 : 11, 72); recUi(false);
     if (ok) say("動画を保存しました");
-    if (restart) start();
+    if (restart) { if (legacy()) { close(); view.postDelayed(this::open, 700); } else start(); }
   }
   void shoot() {
     if (session == null) { busy = false; return; }
