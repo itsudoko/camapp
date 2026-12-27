@@ -180,11 +180,13 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     SeekBar b = new SeekBar(this); b.setMax(1000); b.setProgress(power.getProgress()); l.addView(b);
     button(l, "音量ボタン: " + (volZoom ? "ズーム" : "撮影"), v -> { volZoom = !volZoom; ((Button)v).setText("音量ボタン: " + (volZoom ? "ズーム" : "撮影")); pref.edit().putBoolean("vol", volZoom).apply(); });
     button(l, "左右反転: " + (lefty ? "ON" : "OFF"), v -> { pref.edit().putBoolean("left", !lefty).apply(); recreate(); });
-    button(l, "プレビューの縦伸ばし: " + pref.getInt("stretch", 100) + "%", v -> {
-      int n = pref.getInt("stretch", 100) + 5; if (n > 140) n = 100;
-      pref.edit().putInt("stretch", n).apply(); ((Button)v).setText("プレビューの縦伸ばし: " + n + "%"); if (!recording && !busy) { close(); view.postDelayed(this::open, 500); } });
+    button(l, "縦横の補正(このカメラ): " + stretch() + "%", v -> {
+      int[] list = {100, 125, 150, 178, 200}; int k = 0;
+      for (int n = 0; n < list.length; n++) if (list[n] == stretch()) k = n;
+      pref.edit().putInt("stretch" + camIndex%2, list[(k+1)%list.length]).apply(); ((Button)v).setText("縦横の補正(このカメラ): " + stretch() + "%");
+      if (preview != null) layoutPreview(); });
     button(l, "端末診断", v -> diagnose());
-    new AlertDialog.Builder(this).setTitle("設定").setView(l).setPositiveButton("閉じる", null)
+    new AlertDialog.Builder(this).setTitle("設定 - CamApp 1.0").setView(l).setPositiveButton("閉じる", null)
       .setOnDismissListener(d -> { power.setProgress(b.getProgress()); pref.edit().putInt("power", b.getProgress()).apply(); }).show();
   }
   void icon(Button b, final int type, int size) {
@@ -280,12 +282,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
           catch (Exception e) { expected = frames.size(); }
         finishIfReady();
       }, handler);
-      int bw = view.getWidth(), bh = ((View)view.getParent()).getHeight();
-      float k = getPreferences(0).getInt("stretch", 100)/100f;
-      int w = Math.min(bw, (int)(bh * preview.getHeight() / (preview.getWidth()*k)));
-      view.setLayoutParams(new FrameLayout.LayoutParams(w, (int)(w * k * preview.getWidth() / preview.getHeight()), Gravity.CENTER));
-      grid.setLayoutParams(new FrameLayout.LayoutParams(view.getLayoutParams().width, view.getLayoutParams().height, Gravity.CENTER));
-      peak.setLayoutParams(new FrameLayout.LayoutParams(view.getLayoutParams().width, view.getLayoutParams().height, Gravity.CENTER));
+      layoutPreview();
       opening = true;
       m.openCamera(id, new CameraDevice.StateCallback() {
         public void onOpened(CameraDevice c) { opening = false; cam = c; view.postDelayed(() -> { sliders(); if (cam == c) start(); }, 200); }
@@ -293,6 +290,13 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         public void onError(CameraDevice c, int e) { opening = false; busy = false; session = null; c.close(); cam = null; say("カメラエラー " + e); }
       }, handler);
     } catch (Exception e) { opening = false; say("起動失敗: " + e.getMessage()); }
+  }
+  int stretch() { return getPreferences(0).getInt("stretch" + camIndex%2, 100); }
+  void layoutPreview() {
+    int bw = ((View)view.getParent()).getWidth(), bh = ((View)view.getParent()).getHeight();
+    float ratio = stretch()/100f * preview.getWidth() / preview.getHeight();
+    int w = Math.min(bw, (int)(bh/ratio));
+    for (View x : new View[]{view, grid, peak}) x.setLayoutParams(new FrameLayout.LayoutParams(w, (int)(w*ratio), Gravity.CENTER));
   }
   float sensorAspect() {
     Rect a = info.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
@@ -348,7 +352,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     Rect a = info.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
     float z = 1 + (info.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)-1)*zoom.getProgress()/1000f;
     int w = (int)(a.width()/z), h = (int)(a.height()/z), x = (a.width()-w)/2, y = (a.height()-h)/2;
-    q.set(CaptureRequest.SCALER_CROP_REGION, new Rect(x, y, x+w, y+h));
+    if (z > 1.001f) q.set(CaptureRequest.SCALER_CROP_REGION, new Rect(x, y, x+w, y+h));
     if (tapX >= 0) {
       int o = info.get(CameraCharacteristics.SENSOR_ORIENTATION);
       float px = info.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT ? 1-tapX : tapX;
@@ -479,7 +483,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
       int n = merge && !legacy() ? 8 : 1; frames.clear(); expected = n;
       CaptureRequest.Builder q = request(CameraDevice.TEMPLATE_STILL_CAPTURE, reader.getSurface());
       q.set(CaptureRequest.JPEG_QUALITY, (byte)97);
-      if (!merge && !bright && !sharp) q.set(CaptureRequest.JPEG_ORIENTATION, rotation());
+      if (!merge && !bright && !sharp && stretch() == 100) q.set(CaptureRequest.JPEG_ORIENTATION, rotation());
       say(merge && legacy() ? "この機種は合成に未対応のため1枚で撮影します" : "撮影中… 動かさないでください");
       still = q.build();
       stillCallback = new CameraCaptureSession.CaptureCallback() {
@@ -493,14 +497,14 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     if (!busy || frames.size() < expected) return;
     if (frames.isEmpty()) { busy = false; say("撮影に失敗しました"); return; }
     List<byte[]> list = new ArrayList<>(frames); frames.clear(); expected = Integer.MAX_VALUE;
-    int rotation = rotation(); boolean raw = !merge && !bright && !sharp, br = bright, sh = sharp;
+    int rotation = rotation(); float k = stretch()/100f; boolean raw = !merge && !bright && !sharp && k == 1, br = bright, sh = sharp;
     float strength = power.getProgress()/1000f;
     say("処理中…");
     new Thread(() -> {
       try {
         if (raw) { save(null, list.get(0)); say("保存しました"); busy = false; return; }
         Bitmap b = Processor.run(list, strength, br, sh);
-        Matrix m = new Matrix(); m.postRotate(rotation);
+        Matrix m = new Matrix(); m.postRotate(rotation); if (k != 1) m.postScale(deg % 180 == 0 ? 1 : k, deg % 180 == 0 ? k : 1);
         save(Bitmap.createBitmap(b, 0, 0, b.getWidth(), b.getHeight(), m, true), null);
         say("保存しました");
       } catch (Exception | OutOfMemoryError e) { say("処理失敗: " + e); }
