@@ -1,0 +1,61 @@
+
+name: Auto Extract ZIP
+
+on:
+  push:
+    paths:
+      - '**.zip'
+
+permissions:
+  contents: write
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract ZIP files
+        run: |
+          python3 - <<'PY'
+          import zipfile
+          from pathlib import Path
+
+          root = Path(".").resolve()
+
+          for z in root.rglob("*.zip"):
+              if ".git" in z.parts:
+                  continue
+
+              print(f"Extracting: {z}")
+
+              with zipfile.ZipFile(z) as archive:
+                  for info in archive.infolist():
+                      target = (z.parent / info.filename).resolve()
+
+                      # ZIP内のパストラバーサル対策
+                      if not target.is_relative_to(z.parent.resolve()):
+                          raise ValueError(f"Unsafe path: {info.filename}")
+
+                      # シンボリックリンクを拒否
+                      if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                          raise ValueError(f"Symlink rejected: {info.filename}")
+
+                      archive.extract(info, z.parent)
+
+              z.unlink()
+              print(f"Deleted: {z}")
+
+          PY
+
+      - name: Commit extracted files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet || (
+            git commit -m "Auto extract uploaded ZIP files"
+            git push
+          )
