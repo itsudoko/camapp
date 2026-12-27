@@ -1,1 +1,6 @@
-plugins { id 'com.android.application' version '8.5.2' apply false }
+plugins { id 'com.android.application' }
+android {
+  namespace 'com.itsudoko.camapp'
+  compileSdk 34
+  defaultConfig { applicationId 'com.itsudoko.camapp'; minSdk 21; targetSdk 34; versionCode 2; versionName '1.0' }
+}
